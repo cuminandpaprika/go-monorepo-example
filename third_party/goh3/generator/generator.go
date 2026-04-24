@@ -1,0 +1,214 @@
+// Copyright 2024 The ch3 Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build ignore
+// +build ignore
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"modernc.org/cc/v4"
+	ccgo "modernc.org/ccgo/v4/lib"
+	util "modernc.org/fileutil/ccgo"
+)
+
+const (
+	archivePath   = "v4.4.1.tar.gz"
+	extractedName = "h3-4.4.1"
+)
+
+var (
+	goarch = env("TARGET_GOARCH", env("GOARCH", runtime.GOARCH))
+	goos   = env("TARGET_GOOS", env("GOOS", runtime.GOOS))
+	target = fmt.Sprintf("%s/%s", goos, goarch)
+	libc   = "modernc.org/libc"
+)
+
+func fail(rc int, msg string, args ...any) {
+	fmt.Fprintln(os.Stderr, strings.TrimSpace(fmt.Sprintf(msg, args...)))
+	os.Exit(rc)
+}
+
+func main() {
+	if ccgo.IsExecEnv() {
+		if err := ccgo.NewTask(goos, goarch, os.Args, os.Stdout, os.Stderr, nil).Main(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		return
+	}
+
+	f, err := os.Open(archivePath)
+	if err != nil {
+		fail(1, "cannot open tar file (run generator from project root): %v\n", err)
+	}
+	defer f.Close()
+
+	tempDir := os.Getenv("GO_GENERATE_DIR")
+	dev := os.Getenv("GO_GENERATE_DEV") != ""
+	if tempDir == "" {
+		if tempDir, err = os.MkdirTemp("", "ch3-generate"); err != nil {
+			fail(1, "creating temp dir: %v\n", err)
+		}
+		defer func() {
+			if os.Getenv("GO_GENERATE_KEEP") == "" {
+				os.RemoveAll(tempDir)
+			} else {
+				fmt.Printf("%s: temporary directory kept\n", tempDir)
+			}
+		}()
+	} else {
+		util.MustShell(true, context.Background(), "sh", "-c", fmt.Sprintf("rm -rf %s", filepath.Join(tempDir, extractedName)))
+	}
+
+	util.MustUntar(true, tempDir, f, nil)
+	libRoot := filepath.Join(tempDir, extractedName)
+
+	fmt.Fprintf(os.Stderr, "archivePath %s\n", archivePath)
+	fmt.Fprintf(os.Stderr, "tempDir %s\n", tempDir)
+	fmt.Fprintf(os.Stderr, "libRoot %s\n", libRoot)
+
+	util.MustInDir(true, libRoot, func() (err error) {
+		util.MustShell(true, context.Background(), "sh", "-c", fmt.Sprintf("go mod init example.com/ch3 ; go get %s@latest", libc))
+		if dev {
+			util.MustShell(true, context.Background(), "sh", "-c", fmt.Sprintf("go work init ; go work use . $GOPATH/src/%s", libc))
+		}
+
+		// 1. Run CMake solely to generate h3api.h and any other config headers
+		util.MustShell(true, context.Background(), "cmake",
+			"-B", "build",
+			"-DBUILD_SHARED_LIBS=OFF",
+		)
+
+		// 2. Find all the C source files
+		cFiles, err := filepath.Glob("src/h3lib/lib/*.c")
+		if err != nil || len(cFiles) == 0 {
+			fail(1, "could not find H3 C source files")
+		}
+
+		// 3. Prepare explicit ccgo arguments
+		args := []string{os.Args[0]}
+		if dev {
+			args = append(args, "-absolute-paths", "-positions")
+		}
+		args = append(args,
+			"-o", "libh3.go",
+			"--package-name=ch3",
+			"--prefix-enumerator=_",
+			"--prefix-external=X",
+			"--prefix-field=F",
+			"--prefix-macro=D",
+			"--prefix-static-internal=_",
+			"--prefix-static-none=_",
+			"--prefix-tagged-enum=_",
+			"--prefix-tagged-struct=T",
+			"--prefix-tagged-union=T",
+			"--prefix-typename=T",
+			"--prefix-undefined=_",
+			"-extended-errors",
+			"--libc", libc,
+			"-I", "src/h3lib/include",
+			"-I", "build/src/h3lib/include", // Location of the generated h3api.h
+			"-DNDEBUG",
+			"-Dbool=_Bool",
+			"-Dtrue=1",
+			"-Dfalse=0",
+			"-D_XOPEN_SOURCE=700",
+			"-D_Float128=double",
+			"-D__float128=double",
+		)
+
+		if s := cc.LongDouble64Flag(goos, goarch); s != "" {
+			args = append(args, s)
+		}
+		if strings.Contains(goarch, "arm") {
+			args = append(args, "-ignore-unsupported-alignment")
+		}
+
+		// Append all .c files to the compiler arguments
+		args = append(args, cFiles...)
+
+		// 4. Run ccgo AST translation directly
+		if err = ccgo.NewTask(goos, goarch, args, os.Stdout, os.Stderr, nil).Main(); err != nil {
+			fail(1, "ccgo translation failed: %v", err)
+		}
+
+		return nil
+	})
+
+	// Ensure target directory exists
+	outDir := "ch3"
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		fail(1, "could not create ch3 directory: %v", err)
+	}
+
+	// Copy the generated file into the ch3 subpackage
+	fn := fmt.Sprintf("ccgo_%s_%s.go", goos, goarch)
+	outPath := filepath.Join(outDir, fn)
+	util.MustCopyFile(true, outPath, filepath.Join(libRoot, "libh3.go"), nil)
+
+	// 5. Fix missing OS builtins and incorrect iqlibc prefixes
+	if b, err := os.ReadFile(outPath); err == nil {
+		patched := strings.ReplaceAll(string(b), "iqlibc.", "libc.")
+		patched = strings.ReplaceAll(patched, "libc.X__builtin_isfinite", "X__builtin_isfinite")
+		patched = strings.ReplaceAll(patched, "libc.X__builtin_isnan", "X__builtin_isnan")
+		patched = strings.ReplaceAll(patched, "libc.X__builtin_isinf", "X__builtin_isinf")
+		patched = strings.ReplaceAll(patched, "libc.X__builtin_lround", "X__builtin_lround") // FreeBSD fix
+		os.WriteFile(outPath, []byte(patched), 0644)
+	}
+
+	// 6. Generate the polyfill file inside the ch3 package to satisfy the missing functions
+	polyfillCode := `// Code generated by generator.go. DO NOT EDIT.
+package ch3
+
+import (
+	"math"
+
+	"modernc.org/libc"
+)
+
+func X__builtin_isfinite(tls *libc.TLS, x float64) int32 {
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		return 0
+	}
+	return 1
+}
+
+func X__builtin_isnan(tls *libc.TLS, x float64) int32 {
+	if math.IsNaN(x) {
+		return 1
+	}
+	return 0
+}
+
+func X__builtin_isinf(tls *libc.TLS, x float64) int32 {
+	if math.IsInf(x, 0) {
+		return 1
+	}
+	return 0
+}
+
+func X__builtin_lround(tls *libc.TLS, x float64) int64 {
+	return int64(math.Round(x))
+}
+`
+	polyfillPath := filepath.Join(outDir, "polyfills.go")
+	os.WriteFile(polyfillPath, []byte(polyfillCode), 0644)
+
+	util.Shell(context.Background(), "git", "status")
+}
+
+func env(name, deflt string) (r string) {
+	r = deflt
+	if s := os.Getenv(name); s != "" {
+		r = s
+	}
+	return r
+}
